@@ -1,6 +1,8 @@
 import { customAlphabet } from 'nanoid'
 import { z } from 'zod'
+import { normalizeDomain } from '../utils/domain'
 import { LINK_PASSWORD_MASK_PREFIX } from '../utils/link-password'
+import { isWithinLinkSearchKeywordLimit, LINK_SEARCH_KEYWORD_MAX_BYTES, MAX_SLUG_LENGTH } from '../utils/link-search'
 
 const { slugRegex, reserveSlug } = useAppConfig()
 
@@ -25,13 +27,31 @@ export const MAX_URL_LENGTH = configuredMaxUrlLength
 
 export const nanoid = (length: number = slugDefaultLength) => customAlphabet('23456789abcdefghjkmnpqrstuvwxyz', length)
 
-const GeoSchema = z.preprocess((value) => {
+const MAX_GEO_ROUTES = 26 * 26
+
+const GeoSchema = z.preprocess((value, ctx) => {
   if (!value || typeof value !== 'object' || Array.isArray(value))
     return value
 
-  return Object.fromEntries(
-    Object.entries(value as Record<string, unknown>).map(([key, url]) => [key.trim().toUpperCase(), url]),
-  )
+  const record = value as Record<string, unknown>
+  // Stop past the two-letter code ceiling in a single pass so oversized objects
+  // fail before allocating full entry arrays or validating every key in `z.record`.
+  const normalized: Record<string, unknown> = {}
+  let count = 0
+  for (const key in record) {
+    if (!Object.hasOwn(record, key))
+      continue
+    if (++count > MAX_GEO_ROUTES) {
+      ctx.addIssue({
+        code: 'custom',
+        message: `Geo routing rules must not exceed ${MAX_GEO_ROUTES} entries`,
+      })
+      return z.NEVER
+    }
+    normalized[key.trim().toUpperCase()] = record[key]
+  }
+
+  return normalized
 }, z.record(z.string().trim().regex(/^[A-Z]{2}$/), z.string().trim().url().max(MAX_URL_LENGTH)))
 
 const TagsSchema = z.preprocess((value) => {
@@ -56,7 +76,7 @@ export const UrlSchema = z.string()
   .min(1, 'URL is required')
   .max(MAX_URL_LENGTH, `URL must not exceed ${MAX_URL_LENGTH} characters`)
   .url('URL format is invalid')
-export const SlugSchema = z.string().trim().max(2048).regex(new RegExp(slugRegex))
+export const SlugSchema = z.string().trim().max(MAX_SLUG_LENGTH).regex(new RegExp(slugRegex))
 // `server/middleware/1.redirect.ts` skips reserved slugs before it looks a link up, so a
 // link written to one never redirects. Reject them where new links come in, and compare
 // case-insensitively because write paths lowercase the slug unless `caseSensitive` is set.
@@ -66,6 +86,22 @@ const NewSlugSchema = SlugSchema.refine(
   slug => !reservedSlugs.has(slug.toLowerCase()),
   'slug is reserved',
 )
+const FaviconSchema = z.string().trim().max(128).refine((value) => {
+  if (value.startsWith('/'))
+    return !value.startsWith('//')
+  try {
+    const { protocol } = new URL(value)
+    return protocol === 'http:' || protocol === 'https:'
+  }
+  catch {
+    return false
+  }
+}, 'favicon must be an http(s) URL or a relative path')
+const DomainSchema = z.string().trim().max(255).refine(
+  value => Boolean(normalizeDomain(value)),
+  'Domain format is invalid',
+)
+
 const TimestampSchema = z.number().int().safe()
 const ExpirationSchema = TimestampSchema.refine(expiration => expiration > Math.floor(Date.now() / 1000), {
   message: 'expiration must be greater than current time',
@@ -76,15 +112,18 @@ const ExpirationSchema = TimestampSchema.refine(expiration => expiration > Math.
 export const LinkFieldsSchema = z.object({
   url: UrlSchema.describe('The target URL.'),
   slug: SlugSchema.describe('The slug identifying the short link.'),
+  domain: DomainSchema.optional().describe('Restrict the short link to a specific domain (host). Leave unset to serve on all domains.'),
   comment: z.string().trim().max(2048).optional().describe('Optional internal note.'),
   expiration: ExpirationSchema.optional().describe('Unix seconds. Must be in the future.'),
   title: z.string().trim().max(256).optional().describe('Overrides the title in the link preview.'),
   description: z.string().trim().max(2048).optional().describe('Overrides the description in the link preview.'),
   image: z.string().trim().max(128).optional().describe('Overrides the image in the link preview.'),
+  favicon: FaviconSchema.optional().describe('Browser tab icon on pages rendered for the link, such as cloaking.'),
   apple: z.string().trim().url().max(MAX_URL_LENGTH).optional().describe('Apple App Store redirect URL.'),
   google: z.string().trim().url().max(MAX_URL_LENGTH).optional().describe('Google Play Store redirect URL.'),
   cloaking: z.boolean().optional().describe('Mask the destination URL behind the short link.'),
-  redirectWithQuery: z.boolean().optional().describe('Append incoming query parameters to the destination URL.'),
+  redirectWithQuery: z.boolean().optional().describe('Append incoming query parameters to the destination URL. Omit to follow the global setting.'),
+  disableOg: z.boolean().optional().describe('Disable social media OpenGraph preview cards for this link. Omit to follow the global setting.'),
   proxy: z.boolean().optional().describe('Reverse-proxy the destination instead of redirecting.'),
   password: LinkPasswordSchema.optional(),
   unsafe: z.boolean().optional().describe('Show a warning page before redirecting.'),
@@ -94,7 +133,12 @@ export const LinkFieldsSchema = z.object({
 
 export const CreateLinkSchema = LinkFieldsSchema.extend({
   id: IdSchema.default(nanoid(10)),
-  slug: NewSlugSchema.default(nanoid()),
+  // `default()` only fires on `undefined`, so a blank slug would fail the slug pattern
+  // instead of generating one. Normalized the way `ImportLinkSchema` handles an empty `id`.
+  slug: z.preprocess(
+    value => typeof value === 'string' && !value.trim() ? undefined : value,
+    NewSlugSchema.default(nanoid()),
+  ).describe('The slug identifying the short link. Omit it or send an empty string to generate one.'),
   createdAt: TimestampSchema.default(() => Math.floor(Date.now() / 1000)),
   updatedAt: TimestampSchema.default(() => Math.floor(Date.now() / 1000)),
 })
@@ -119,19 +163,24 @@ export const StoredLinkSchema = LinkFieldsSchema.extend({
 })
 
 const LinkKeywordSchema = z.string().trim().refine(
-  value => new TextEncoder().encode(value.toLowerCase().replace(/[!%_]/g, '!$&')).length <= 48,
-  { message: 'Search query must not exceed 48 UTF-8 bytes' },
-).describe('Case-insensitive substring matched against slug, URL, comment, or tag. Limited to 48 UTF-8 bytes.')
+  isWithinLinkSearchKeywordLimit,
+  { message: `Search query must not exceed ${LINK_SEARCH_KEYWORD_MAX_BYTES} UTF-8 bytes` },
+).describe(`Case-insensitive substring matched against slug, URL, comment, or tag. Limited to ${LINK_SEARCH_KEYWORD_MAX_BYTES} UTF-8 bytes.`)
 
+const LinkSlugFilterSchema = z.string().trim().min(1).max(MAX_SLUG_LENGTH).describe('Short link slug matched exactly.')
 const LinkTagFilterSchema = z.string().trim().toLowerCase().min(1).max(32).describe('Exact tag match, normalized to lowercase.')
+const LinkOwnerFilterSchema = z.string().trim().min(1).max(320).describe('Admin-only: exact owner email filter, or "__unassigned__" for links with no owner. Ignored for non-admins.')
 const LinkStatusFilterSchema = z.enum(['active', 'expired', 'all']).default('active')
 const LinkQueryLimitSchema = z.coerce.number().int().min(1).max(1000).default(20).describe('Maximum number of results, 1-1000.')
 
 /** Read contracts shared by the REST link routes and the MCP link tools. */
 export const LinkFilterQuerySchema = z.object({
   q: LinkKeywordSchema.optional(),
+  slug: LinkSlugFilterSchema.optional(),
   url: z.string().trim().url().max(MAX_URL_LENGTH).optional().describe('Target URL matched exactly.'),
   tag: LinkTagFilterSchema.optional(),
+  domain: DomainSchema.optional().describe('Exact domain filter (host).'),
+  owner: LinkOwnerFilterSchema.optional(),
   status: LinkStatusFilterSchema,
 })
 
@@ -149,15 +198,23 @@ export const ListLinksQuerySchema = z.object({
   cursor: z.string().trim().max(1024).optional().describe('Pagination cursor returned by a previous call.'),
   sort: z.enum(['az', 'za', 'newest', 'oldest']).default('newest'),
   tag: LinkTagFilterSchema.optional(),
+  domain: DomainSchema.optional().describe('Exact domain filter (host).'),
+  owner: LinkOwnerFilterSchema.optional(),
   status: LinkStatusFilterSchema,
 })
 
 export const LinkSlugQuerySchema = z.object({
-  slug: z.string().trim().min(1).max(2048),
+  slug: z.string().trim().min(1).max(MAX_SLUG_LENGTH),
 })
 
 export const DeleteLinkSchema = z.object({
   slug: SlugSchema.min(1),
+  deleteAssets: z.boolean().optional().default(false).describe('Also delete uploaded R2 images under this slug.'),
+})
+
+export const SetLinkOwnerSchema = z.object({
+  slug: SlugSchema.min(1),
+  ownerEmail: z.string().nullable(),
 })
 
 export function parseLegacyKvLink(value: unknown, slug: string) {

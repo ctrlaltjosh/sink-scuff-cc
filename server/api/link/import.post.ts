@@ -1,6 +1,7 @@
 import type { ImportResult } from '#shared/schemas/import'
 import { ImportDataSchema } from '#shared/schemas/import'
 import { nanoid } from '#shared/schemas/link'
+import { normalizeDomain } from '#shared/utils/domain'
 
 defineRouteMeta({
   openAPI: {
@@ -20,17 +21,27 @@ function describeImportError(error: unknown): string {
   return error.message || (error as { statusMessage?: string }).statusMessage || 'Unknown error'
 }
 
+function getImportLinkCount(body: unknown): number {
+  if (Array.isArray(body))
+    return body.length
+  if (body && typeof body === 'object' && 'links' in body && Array.isArray(body.links))
+    return body.links.length
+  return 0
+}
+
 export default eventHandler(async (event) => {
   assertLinkWritesAllowed(event, 'import')
 
-  const importData = await readValidatedBody(event, ImportDataSchema.parse)
   const { importRequestLimit } = useRuntimeConfig(event)
-  if (importData.links.length > importRequestLimit) {
+  const rawBody = await readBody(event, { strict: true })
+  if (getImportLinkCount(rawBody) > importRequestLimit) {
     throw createError({
       status: 400,
       statusText: `Too many links. Maximum ${importRequestLimit} links per request.`,
     })
   }
+
+  const importData = parseValidated(ImportDataSchema, rawBody)
 
   const result: ImportResult = {
     success: 0,
@@ -48,12 +59,15 @@ export default eventHandler(async (event) => {
       const index = offset + chunkIndex
 
       try {
+        assertProxyPermission(event, linkData)
         const slug = normalizeSlug(event, linkData.slug)
         const now = Math.floor(Date.now() / 1000)
+        const domain = linkData.domain ? normalizeDomain(linkData.domain) : undefined
         const link = {
           ...linkData,
           id: linkData.id || nanoid(10)(),
           slug,
+          ...(domain ? { domain } : {}),
           createdAt: linkData.createdAt ?? now,
           updatedAt: linkData.updatedAt ?? now,
         }
