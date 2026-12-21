@@ -230,6 +230,23 @@ describe('/api/link/import', { concurrent: false }, () => {
     expect(response.status).toBe(400)
   })
 
+  it('accepts a minimal top-level array and an object without version', async () => {
+    const arraySlug = trackSlug(`import-array-${crypto.randomUUID()}`)
+    const noVersionSlug = trackSlug(`import-min-${crypto.randomUUID()}`)
+
+    const arrayResponse = await postJson('/api/link/import', [
+      { url: 'https://example.com/array', slug: arraySlug },
+    ])
+    expect(arrayResponse.status).toBe(200)
+    expect(await arrayResponse.json()).toMatchObject({ success: 1, skipped: 0, failed: 0 })
+
+    const noVersionResponse = await postJson('/api/link/import', {
+      links: [{ url: 'https://example.com/no-version', slug: noVersionSlug }],
+    })
+    expect(noVersionResponse.status).toBe(200)
+    expect(await noVersionResponse.json()).toMatchObject({ success: 1, skipped: 0, failed: 0 })
+  })
+
   it('rejects imports over the server request limit', async () => {
     const links = Array.from({ length: 101 }, (_, index) => ({
       url: 'https://example.com',
@@ -240,5 +257,26 @@ describe('/api/link/import', { concurrent: false }, () => {
 
     expect(response.status).toBe(400)
     expect(response.statusText).toBe('Too many links. Maximum 100 links per request.')
+  })
+
+  it('rejects oversized invalid imports before per-link schema validation in both formats', async () => {
+    const invalidLinks = Array.from({ length: 101 }, () => ({ url: 'not-a-url' }))
+
+    for (const payload of [invalidLinks, { version: '1.0', links: invalidLinks }]) {
+      const response = await postJson('/api/link/import', payload)
+
+      expect(response.status).toBe(400)
+      expect(response.statusText).toBe('Too many links. Maximum 100 links per request.')
+      expect((await response.text()).length).toBeLessThan(2_048)
+    }
+  })
+
+  it('keeps the 400 response bounded when an in-limit import batch fails validation', async () => {
+    const invalidLinks = Array.from({ length: 50 }, () => ({ url: 'not-a-url' }))
+    const response = await postJson('/api/link/import', { version: '1.0', links: invalidLinks })
+
+    expect(response.status).toBe(400)
+    const text = await response.text()
+    expect(text.length).toBeLessThan(2_048)
   })
 })

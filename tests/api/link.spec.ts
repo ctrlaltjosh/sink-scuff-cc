@@ -104,6 +104,27 @@ describe('/api/link/create', { concurrent: false }, () => {
     expect(data.link.tags).toEqual([])
   })
 
+  it('generates a slug when an empty one is sent', async () => {
+    const response = await postJson('/api/link/create', { url: 'https://example.com/blank-slug', slug: '' })
+    expect(response.status).toBe(201)
+
+    const data = await response.json() as { link: { slug: string }, shortLink: string }
+    trackSlug(data.link.slug)
+    expect(data.link.slug).not.toBe('')
+    expect(data.shortLink).toContain(data.link.slug)
+  })
+
+  it('rejects non-http(s) and protocol-relative favicons', async () => {
+    for (const favicon of ['javascript:alert(1)', 'data:image/png;base64,AA==', '//evil.example/icon.png']) {
+      const response = await postJson('/api/link/create', {
+        url: 'https://example.com/favicon-check',
+        slug: `bad-favicon-${crypto.randomUUID()}`,
+        favicon,
+      })
+      expect(response.status, favicon).toBe(400)
+    }
+  })
+
   it('creates new link with valid data', async () => {
     const payload = createLinkPayload()
     const response = await postJson('/api/link/create', payload)
@@ -145,6 +166,45 @@ describe('/api/link/create', { concurrent: false }, () => {
     expect(data.data.message).toContain('URL must not exceed 16384 characters')
   })
 
+  it('rejects oversized geo maps before validating every key and keeps the 400 response bounded', async () => {
+    const geo = Object.fromEntries(
+      Array.from({ length: 2_000 }, (_, index) => [`invalid-key-${index}`, 'not-a-url']),
+    )
+    const response = await postJson('/api/link/create', {
+      url: 'https://example.com',
+      slug: `oversized-geo-${crypto.randomUUID()}`,
+      geo,
+    })
+
+    expect(response.status).toBe(400)
+    const text = await response.text()
+    expect(text.length).toBeLessThan(2_048)
+
+    const body = JSON.parse(text) as { message: string, data: { message: string, issues: unknown[] } }
+    expect(body.data.message).toContain('676')
+    expect(body.data.issues).toHaveLength(1)
+  })
+
+  it('bounds validation error responses when a request triggers many zod issues', async () => {
+    // Stays under the 676-key geo limit so z.record validates every entry and emits hundreds of issues.
+    const geo = Object.fromEntries(
+      Array.from({ length: 500 }, (_, index) => [`bad-${index}`, 'not-a-url']),
+    )
+    const response = await postJson('/api/link/create', {
+      url: 'not-a-url',
+      slug: `many-issues-${crypto.randomUUID()}`,
+      geo,
+    })
+
+    expect(response.status).toBe(400)
+    const text = await response.text()
+    expect(text.length).toBeLessThan(2_048)
+
+    const body = JSON.parse(text) as { data: { message: string, issues: unknown[] } }
+    expect(body.data.issues).toHaveLength(5)
+    expect(body.data.message).toContain('more)')
+  })
+
   it('returns 409 when slug already exists', async () => {
     const payload = createLinkPayload()
     await postJson('/api/link/create', payload)
@@ -167,6 +227,27 @@ describe('/api/link/create', { concurrent: false }, () => {
     const data = await response.json() as { link: { password?: string } }
     expectMaskedPassword(data.link.password, password)
     await expectStoredHashedPassword(payload.slug, password)
+  })
+
+  it('hides plaintext tail for short passwords (< 6 chars)', async () => {
+    const password = '989'
+    const payload = {
+      url: 'https://example.com/short-password',
+      slug: trackSlug(`create-short-password-${crypto.randomUUID()}`),
+      password,
+    }
+
+    const response = await postJson('/api/link/create', payload)
+    expect(response.status).toBe(201)
+
+    const data = await response.json() as { link: { password?: string } }
+    expectMaskedPassword(data.link.password, password)
+    await expectStoredHashedPassword(payload.slug, password)
+
+    const queryResponse = await fetchWithAuth(`/api/link/query?slug=${payload.slug}`)
+    expect(queryResponse.status).toBe(200)
+    const queried = await queryResponse.json() as { password?: string }
+    expectMaskedPassword(queried.password, password)
   })
 
   it('returns 400 when url is missing', async () => {
@@ -586,5 +667,77 @@ describe('link proxy field persistence', { concurrent: false }, () => {
     expect(clearResponse.status).toBe(201)
     const clearData = await clearResponse.json() as { link: { proxy?: boolean } }
     expect(clearData.link.proxy).toBe(false)
+  })
+})
+
+describe('multi-domain link persistence and filtering', { concurrent: false }, () => {
+  it('normalizes domain on create/edit, uses it in shortLink, and supports list/count/search filtering', async () => {
+    const domainA = `a-${crypto.randomUUID().slice(0, 8)}.example.com`
+    const domainB = `b-${crypto.randomUUID().slice(0, 8)}.example.com`
+    const slugA = trackSlug(`domain-a-${crypto.randomUUID().slice(0, 8)}`)
+    const slugB = trackSlug(`domain-b-${crypto.randomUUID().slice(0, 8)}`)
+    const slugAny = trackSlug(`domain-any-${crypto.randomUUID().slice(0, 8)}`)
+    const keyword = `multidomain-${crypto.randomUUID().slice(0, 8)}`
+
+    const invalid = await postJson('/api/link/create', {
+      url: 'https://example.com/invalid-domain',
+      slug: trackSlug(`domain-bad-${crypto.randomUUID().slice(0, 8)}`),
+      domain: 'bad.example.com/with-path',
+    })
+    expect(invalid.status).toBe(400)
+
+    const createA = await postJson('/api/link/create', {
+      url: 'https://example.com/a',
+      slug: slugA,
+      domain: `https://${domainA.toUpperCase()}/`,
+      comment: keyword,
+    })
+    expect(createA.status).toBe(201)
+    const dataA = await createA.json() as { link: { domain?: string }, shortLink: string }
+    expect(dataA.link.domain).toBe(domainA)
+    expect(dataA.shortLink).toBe(`http://${domainA}/${slugA}`)
+
+    expect((await postJson('/api/link/create', {
+      url: 'https://example.com/b',
+      slug: slugB,
+      domain: domainB,
+      comment: keyword,
+    })).status).toBe(201)
+
+    expect((await postJson('/api/link/create', {
+      url: 'https://example.com/any',
+      slug: slugAny,
+      comment: keyword,
+    })).status).toBe(201)
+
+    const listA = await fetchWithAuth(`/api/link/list?domain=${encodeURIComponent(domainA.toUpperCase())}`)
+    expect(listA.status).toBe(200)
+    const listData = await listA.json() as { links: { slug: string, domain?: string }[] }
+    expect(listData.links.map(l => l.slug)).toEqual([slugA])
+
+    const countA = await fetchWithAuth(`/api/link/count?domain=${encodeURIComponent(domainA)}`)
+    expect(countA.status).toBe(200)
+    expect(await countA.json()).toEqual({ count: 1 })
+
+    const searchA = await fetchWithAuth(`/api/link/search?q=${encodeURIComponent(keyword)}&domain=${encodeURIComponent(domainA)}`)
+    expect(searchA.status).toBe(200)
+    const searchData = await searchA.json() as { slug: string, domain?: string }[]
+    expect(searchData.map(item => ({ slug: item.slug, domain: item.domain }))).toEqual([
+      { slug: slugA, domain: domainA },
+    ])
+
+    // Editing without domain clears domain back to all-domains.
+    const clearEdit = await putJson('/api/link/edit', {
+      url: 'https://example.com/a',
+      slug: slugA,
+      comment: keyword,
+    })
+    expect(clearEdit.status).toBe(201)
+    const clearedData = await clearEdit.json() as { link: { domain?: string }, shortLink: string }
+    expect(clearedData.link.domain).toBeUndefined()
+    expect(clearedData.shortLink).toBe(`http://localhost/${slugA}`)
+
+    const countAfterClear = await fetchWithAuth(`/api/link/count?domain=${encodeURIComponent(domainA)}`)
+    expect(await countAfterClear.json()).toEqual({ count: 0 })
   })
 })

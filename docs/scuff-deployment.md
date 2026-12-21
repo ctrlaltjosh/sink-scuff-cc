@@ -9,6 +9,7 @@ Preserve the existing bindings and runtime secrets. Never delete the original KV
 - `KV`: namespace `82489f4c8d4148a68569d7d41fc25450` (`Sink-scuffed`)
 - `DB`: D1 database `sink-scuff-cc`, ID `826b373c-ad18-4a53-81da-3642a24a8e26`
 - `ANALYTICS`: dataset `sink_events`
+- `ANALYTICS_SQL`: Cloudflare SQL binding used for analytics queries (falls back to the `NUXT_CF_*` HTTP transport when absent)
 - `sink_engine`: legacy alias for the same dataset
 - `R2`: bucket `sink`
 - `AI`: existing Workers AI binding
