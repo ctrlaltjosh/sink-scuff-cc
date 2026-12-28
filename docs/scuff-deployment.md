@@ -39,6 +39,13 @@ SINK_DATASET=sink_events
 `SINK_DATASET` is on the forwarded allowlist in `cloudflare.config.ts`, so it is re-declared as a
 plain-text Worker var on every deploy; the `DEPLOY_*` five only need to exist at build time.
 
+Since v0.4.1 `cloudflare.config.ts` also reads an optional `DEPLOY_WORKER_NAME` (default `sink`), and
+it matches this Worker, so no extra build variable is required. v0.4.1 adds
+`drizzle/0010_link_search.sql` — an FTS5 search index plus triggers — which the deploy command applies
+through `pnpm db:migrate:remote` before publishing, and sets the
+`global_fetch_strictly_public` compatibility flag so Worker-to-own-zone requests (link checks,
+proxy mode) go through the zone's public entry point, where Cloudflare Access/WAF rules still apply.
+
 Workers Builds production runs `pnpm run build` (Nitro output in `.output/`) and then
 `pnpm run deploy`, which is `pnpm db:migrate:remote && cf deploy --prebuilt`. A failed build therefore
 never reaches the deploy step.
